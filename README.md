@@ -1,131 +1,84 @@
-# ALIGN-backend
+# ALIGN backend
 
-Beginner-friendly CommonJS backend for the ALIGN frontend using Express + MongoDB/Mongoose.
+API for ALIGN, a relationship check-in app: daily questions matched to how long a couple has been married, saved reflections, streaks and weekly summaries.
 
-ALIGN is a relationship check-in app that helps couples stay connected through daily questions, emotional reflections, streaks, and weekly insights.
-
-## Stack
-
-- Node.js + Express
-- MongoDB + Mongoose
-- CommonJS
-- JWT authentication
-- Resend email delivery
-- Dotenv
-- CORS
-- Helmet
-- Morgan
+**Stack:** Node.js 20+, Express 5, MongoDB (Mongoose), JWT auth with bcrypt password hashing, zod validation. No email service is used.
 
 ## Setup
 
-1. Create a MongoDB database (for example, a MongoDB Atlas cluster) and copy its connection string.
-2. Copy `.env.example` to `.env` and set `MONGO_URI` to that connection string. Add a long, random `JWT_SECRET` and a separate `EMAIL_LOGIN_CODE_SECRET`.
-3. In Resend, create an API key and verify the domain used in `EMAIL_FROM`. Set `RESEND_API_KEY` and `EMAIL_FROM` in `.env`.
-4. Set `CLIENT_URL` to the frontend origin and `PUBLIC_API_URL` to the public backend URL when deploying.
-5. Run `npm install`, then `npm run dev`.
+1. Create a MongoDB database, for example a free MongoDB Atlas cluster, and copy its connection string.
+2. `cp .env.example .env`, then set:
+   - `MONGO_URI`: the connection string.
+   - `MONGO_DB_NAME`: the database name. Defaults to `align`, and its collections are created automatically.
+   - `JWT_SECRET`: 32+ random characters. Generate one with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
+   - `CLIENT_URL`: the frontend origin(s), separated by commas.
+3. `npm install`
+4. `npm run seed` loads the 43 check-in questions. It's safe to run again.
+5. `npm run dev`
 
-The app connects to MongoDB before starting its HTTP server. User accounts, one-time sign-in codes, and verification tokens are stored in MongoDB.
+The server checks its configuration on startup and exits with a clear message if anything is missing.
 
-## Passwordless Email Auth
+| Script | What it does |
+| --- | --- |
+| `npm run dev` | Start with auto-reload |
+| `npm start` | Start for production |
+| `npm run seed` | Sync questions from `src/data/questions.js` into MongoDB |
+| `npm test` | Run the API tests against a throwaway in-memory MongoDB |
 
-The main auth flow sends a 6-digit code by email:
+## Database
 
-- `POST /auth/email/start`
-- `POST /auth/email/verify`
+| Collection | Holds |
+| --- | --- |
+| `users` | Profile, bcrypt password hash, relationship tier, streak, reminder settings |
+| `questions` | Check-in questions per tier (`1-3_years`, `5-7_years`, `other`) |
+| `checkins` | One document per user per ISO week (`2026-W50`) with an array of responses |
 
-The same routes are also mounted under `/api`. These clearer aliases are also available:
+## API
 
-- `POST /auth/magic/request-code`
-- `POST /auth/magic/verify-code`
+Every route is also available under `/api`, for example `/api/auth/login`. Errors are JSON in the form `{ "message": "...", "error": "..." }` (both keys hold the same text).
 
-Returning user start payload:
+Authenticated routes accept either `Authorization: Bearer <token>` or the `alignSession` HTTP-only cookie, which register and login set.
 
-```json
-{
-  "email": "taylor@example.com"
-}
-```
+### Auth
 
-First-time account start payload:
+| Method | Path | Body |
+| --- | --- | --- |
+| POST | `/auth/register` | `firstName` (or `name`), `lastName?`, `email`, `password` (8+ chars), `partnerName?`, `yearsMarried`, `timezone?` |
+| POST | `/auth/login` | `email`, `password` |
+| POST | `/auth/logout` | none |
+| GET | `/auth/me` | none |
+| PATCH | `/auth/me` | any of `firstName`, `lastName`, `partnerName`, `yearsMarried`, `timezone` |
 
-```json
-{
-  "email": "taylor@example.com",
-  "createAccount": true,
-  "firstName": "Taylor",
-  "partnerName": "Jordan",
-  "yearsMarried": 4
-}
-```
+Register and login return `{ token, user, message }`. Both are rate-limited to 10 attempts per 15 minutes per IP.
 
-The backend sends a 6-digit code to the user through Resend. If Resend is not configured, the code is printed in the server logs only in development.
+### Dashboard and check-ins (all require auth)
 
-Verify payload:
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/dashboard` | User plus today's question |
+| GET | `/check-ins/questions` | Today's question, locked once answered until tomorrow |
+| POST | `/check-ins/response` | `questionId?`, `questionText`, `answerText`, `category?`, `moodScale?` (1–5), `weekIdentifier?` |
+| POST | `/check-ins/submit` | `{ responses: [...] }`; unanswered items are skipped |
+| GET | `/check-ins/responses` | All of the user's responses, newest first |
+| PUT | `/check-ins/response/:id` | `answerText?`, `questionText?`, `category?`, `moodScale?` |
+| DELETE | `/check-ins/response/:id` | |
+| GET | `/check-ins/summary/:weekIdentifier` | e.g. `2026-W50` |
+| GET / PUT | `/check-ins/reminder` | `reminderEnabled`, `reminderTime` (`HH:MM`). Stored only; the backend sends no reminders. |
 
-```json
-{
-  "email": "taylor@example.com",
-  "code": "123456"
-}
-```
-
-Successful verification returns a JWT `token`, a serialized `user`, and sets the `alignSession` HTTP-only cookie for browser sessions.
-
-Email delivery uses Resend. Add these to your backend `.env`:
-
-```txt
-RESEND_API_KEY="re_..."
-EMAIL_FROM="ALIGN <hello@yourdomain.com>"
-```
-
-The backend also accepts `RESEND_API` for the API key and `RESEND_EMAIL` for the sender address. Your sender should use a domain you verified in Resend. In production, missing Resend configuration causes email sending to fail instead of pretending a sign-in code was delivered.
-
-## Legacy Email + Password Auth
-
-Classic account creation is available through:
-
-- `POST /auth/register`
-- `POST /auth/login`
-- `POST /auth/logout`
-
-The same routes are also mounted under `/api`, for example `POST /api/auth/register`.
-
-Register payload:
-
-```json
-{
-  "firstName": "Taylor",
-  "lastName": "Smith",
-  "email": "taylor@example.com",
-  "password": "password123",
-  "yearsMarried": 4
-}
-```
-
-`yearsMarried` is required for account creation and may also be sent as `marriedYears`, `marriageYears`, `yearsBeenMarried`, `years_married`, `marriage_years`, `years_been_married`, `howLongMarried`, or `how_long_married`.
-
-Login payload:
-
-```json
-{
-  "email": "taylor@example.com",
-  "password": "password123"
-}
-```
-
-Successful register and login responses include a JWT `token`, a serialized `user`, and set the `alignSession` HTTP-only cookie for browser sessions.
-
-## Project Structure
+## Project structure
 
 ```txt
-.
-├── app.js
-├── package.json
-├── package-lock.json
-├── controllers/
-├── db/
-├── middleware/
-├── models/
-├── routes/
-├── scripts/
-└── services/
+src/
+  server.js          start-up: env check, DB connect, listen, graceful shutdown
+  app.js             Express app (createApp), used by the server and the tests
+  config/            env validation, MongoDB connection
+  data/questions.js  question bank (seed source + fallback)
+  middleware/        auth, validation, errors
+  models/            User, Question, CheckIn
+  routes/            auth, dashboard, check-ins
+  services/          business logic
+  validation/        zod request schemas
+  utils/             dates, HttpError
+scripts/seed.js
+tests/
+```
